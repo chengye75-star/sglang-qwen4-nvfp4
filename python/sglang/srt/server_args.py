@@ -381,6 +381,7 @@ class ServerArgs:
         return resolved
 
     LANGUAGE_MODEL_ONLY_ARCHITECTURES = (
+        "Qwen4ExpForConditionalGeneration",  # G40 local patch
         "DeepseekV4ForCausalLM",
         "Gemma4ForConditionalGeneration",
         "MuseGlimmerForConditionalGeneration",

@@ -1906,6 +1906,13 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
 
 
 def get_mha_host_pool_cls(buffer_info: MHABufferInfo) -> type:
+    from sglang.srt.mem_cache.pool_host.mha_fp4_block16 import (
+        MHATokenToKVPoolFP4Block16Host,
+        is_fp4_block16_token_scales,
+    )
+
+    if is_fp4_block16_token_scales(buffer_info):
+        return MHATokenToKVPoolFP4Block16Host
     scale_layout = buffer_info.scales.layout if buffer_info.scales is not None else None
     if scale_layout in (
         KVScaleLayout.MXFP8_INTERLEAVED,

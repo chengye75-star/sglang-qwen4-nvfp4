@@ -484,6 +484,22 @@ def _get_quant_config(
             hf_quant_config.keys() - {"quant_method"}
         )
         if not (modelopt_mixed_config_incomplete or modelslim_config_incomplete):
+            # G40 local patch: draft online NVFP4 with per-tensor activation scales,
+            # so the draft MoE can run on SM120 (flashinfer_cutlass).
+            if (
+                getattr(model_config, "is_draft_model", False)
+                and model_config.quantization == "nvfp4_online"
+            ):
+                from sglang.srt.layers.quantization.nvfp4_online import (
+                    _ModelOptFp4OnlineConfig,
+                )
+
+                logger.info(
+                    "g40-patch2: draft nvfp4_online -> _ModelOptFp4OnlineConfig"
+                )
+                return _ModelOptFp4OnlineConfig(
+                    packed_modules_mapping=packed_modules_mapping
+                )
             hf_quant_config["packed_modules_mapping"] = packed_modules_mapping
             hf_quant_config["hf_config"] = model_config.hf_config
 
@@ -565,6 +581,20 @@ def _get_quant_config(
                 hf_config=model_config.hf_config,
             )
         if model_config.quantization == "nvfp4_online":
+            if getattr(model_config, "is_draft_model", False):
+                # G40 local patch: draft online NVFP4 uses per-tensor activation
+                # scales so it can run on SM120 (flashinfer_cutlass) instead of
+                # the SM100-only trtllm/cutedsl runners.
+                from sglang.srt.layers.quantization.nvfp4_online import (
+                    _ModelOptFp4OnlineConfig,
+                )
+
+                logger.info(
+                    "g40-patch: draft nvfp4_online -> _ModelOptFp4OnlineConfig (per-tensor)"
+                )
+                return _ModelOptFp4OnlineConfig(
+                    packed_modules_mapping=packed_modules_mapping
+                )
             return quant_cls(packed_modules_mapping=packed_modules_mapping)
         return quant_cls()
 

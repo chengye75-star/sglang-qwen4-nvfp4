@@ -172,10 +172,33 @@ def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens, 
 
 
 @triton.jit
+def _dq_fp4_fast(byte, scale_byte, HIGH: tl.constexpr):
+    nib = (byte >> 4) if HIGH else (byte & 15)
+    nib = nib.to(tl.int32)
+    c = nib & 7
+    e = (c >> 1) & 3
+    m = (c & 1).to(tl.float32)
+    mag = tl.where(
+        e == 0,
+        m * 0.5,
+        tl.where(
+            e == 1,
+            1.0 + m * 0.5,
+            tl.where(e == 2, 2.0 + m, 4.0 + m * 2.0),
+        ),
+    )
+    scale = scale_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    mag = mag * scale
+    return tl.where((nib & 8) != 0, -mag, mag)
+
+
+@triton.jit
 def _sparse_gqa_chunk_prefill(
     q,
     k,
     v,
+    k_scales,
+    v_scales,
     out,
     indices,
     cu_q,
@@ -192,6 +215,12 @@ def _sparse_gqa_chunk_prefill(
     sv_n: tl.constexpr,
     sv_h: tl.constexpr,
     sv_d: tl.constexpr,
+    sks_n: tl.constexpr,
+    sks_h: tl.constexpr,
+    sks_d: tl.constexpr,
+    svs_n: tl.constexpr,
+    svs_h: tl.constexpr,
+    svs_d: tl.constexpr,
     so_m: tl.constexpr,
     so_h: tl.constexpr,
     so_d: tl.constexpr,
@@ -204,6 +233,7 @@ def _sparse_gqa_chunk_prefill(
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     SLOT_INDICES: tl.constexpr,
+    FP4: tl.constexpr,
 ):
     """One query row x one KV head group over its ``topk`` selected tokens.
 
@@ -252,16 +282,69 @@ def _sparse_gqa_chunk_prefill(
         if SLOT_INDICES:
             # 64-bit: slot * sk_n overflows int32 on a pool of a few M tokens.
             token = token.to(tl.int64)
-        keys = tl.load(
-            k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
-            mask=valid[None, :],
-            other=0.0,
-        )
-        values = tl.load(
-            v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
-            mask=valid[:, None],
-            other=0.0,
-        )
+        if FP4:
+            # FP4 pools store packed E2M1 codes (uint8, [slots, heads, D//2])
+            # and E4M3 block-16 scales ([slots, heads, D//16]). Load each
+            # packed byte / scale once, then unpack even (low nibble) and odd
+            # (high nibble) dimensions and interleave.
+            offs_d2 = tl.arange(0, HEAD_DIM // 2)
+            offs_s = tl.arange(0, HEAD_DIM // 16)
+            ks_base = k_scales + k_start * sks_n + group * sks_h
+            vs_base = v_scales + k_start * svs_n + group * svs_h
+            code_k = tl.load(
+                k_base + token[None, :] * sk_n + offs_d2[:, None] * sk_d,
+                mask=valid[None, :],
+                other=0,
+            )
+            sf_k = tl.load(
+                ks_base + token[None, :] * sks_n + offs_s[:, None] * sks_d,
+                mask=valid[None, :],
+                other=0,
+            )
+            sf_k = tl.reshape(
+                tl.broadcast_to(
+                    sf_k[:, None, :], (HEAD_DIM // 16, 8, BLOCK_N)
+                ),
+                (HEAD_DIM // 2, BLOCK_N),
+            )
+            lo_k = _dq_fp4_fast(code_k, sf_k, HIGH=False)
+            hi_k = _dq_fp4_fast(code_k, sf_k, HIGH=True)
+            keys = tl.reshape(
+                tl.permute(tl.join(lo_k, hi_k), (0, 2, 1)),
+                (HEAD_DIM, BLOCK_N),
+            )
+            code_v = tl.load(
+                v_base + token[:, None] * sv_n + offs_d2[None, :] * sv_d,
+                mask=valid[:, None],
+                other=0,
+            )
+            sf_v = tl.load(
+                vs_base + token[:, None] * svs_n + offs_s[None, :] * svs_d,
+                mask=valid[:, None],
+                other=0,
+            )
+            sf_v = tl.reshape(
+                tl.broadcast_to(
+                    sf_v[:, :, None], (BLOCK_N, HEAD_DIM // 16, 8)
+                ),
+                (BLOCK_N, HEAD_DIM // 2),
+            )
+            lo_v = _dq_fp4_fast(code_v, sf_v, HIGH=False)
+            hi_v = _dq_fp4_fast(code_v, sf_v, HIGH=True)
+            values = tl.reshape(
+                tl.join(lo_v, hi_v), (BLOCK_N, HEAD_DIM)
+            )
+        else:
+            keys = tl.load(
+                k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
+                mask=valid[None, :],
+                other=0.0,
+            )
+            values = tl.load(
+                v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
+                mask=valid[:, None],
+                other=0.0,
+            )
         # Direct callers and the KV pool can be FP8; packing uses Q's dtype.
         # QSA stores unscaled K/V, so a plain cast supports both callers.
         keys = keys.to(q_values.dtype)
@@ -438,6 +521,8 @@ def sparse_gqa_fwd_interface_triton_ck(
         q,
         k,
         v,
+        k,
+        v,
         out,
         indices,
         cu_q,
@@ -454,6 +539,12 @@ def sparse_gqa_fwd_interface_triton_ck(
         v.stride(0),
         v.stride(1),
         v.stride(2),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         out.stride(0),
         out.stride(1),
         out.stride(2),
@@ -466,6 +557,7 @@ def sparse_gqa_fwd_interface_triton_ck(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SLOT_INDICES=False,
+        FP4=False,
         num_warps=warps,
         num_stages=stages,
     )
@@ -491,6 +583,8 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
         q,
         k,
         v,
+        k,
+        v,
         out,
         indices,
         cu_q,
@@ -507,6 +601,12 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
         v.stride(0),
         v.stride(1),
         v.stride(2),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
         out.stride(0),
         out.stride(1),
         out.stride(2),
@@ -519,6 +619,7 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SLOT_INDICES=False,
+        FP4=False,
         num_warps=warps,
         num_stages=stages,
     )
@@ -792,7 +893,18 @@ def _resolve_prefill_slots(
 
 
 def sparse_gqa_paged_prefill_triton(
-    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+    q,
+    k_cache,
+    v_cache,
+    slot_table,
+    indices,
+    cu_q,
+    kv_lens,
+    scale,
+    *,
+    max_q,
+    k_scales=None,
+    v_scales=None,
 ):
     """Chunk-prefill sparse attention that reads K/V in place from the KV pool.
 
@@ -834,12 +946,27 @@ def sparse_gqa_paged_prefill_triton(
         BLOCK=triton.next_power_of_2(topk),
         num_warps=4,
     )
+    fp4 = k_scales is not None
+    if fp4:
+        assert v_scales is not None
+        assert k_scales.shape[:-1] == v_scales.shape[:-1] == k_cache.shape[:-1]
+        assert k_cache.shape[-1] * 2 == head_dim
+        assert k_scales.shape[-1] * 16 == head_dim
+        assert k_scales.stride(-1) == 1 and v_scales.stride(-1) == 1
+        k_s_arg, v_s_arg = k_scales, v_scales
+        sks_n, sks_h, sks_d = k_scales.stride(0), k_scales.stride(1), k_scales.stride(2)
+        svs_n, svs_h, svs_d = v_scales.stride(0), v_scales.stride(1), v_scales.stride(2)
+    else:
+        k_s_arg, v_s_arg = k_cache, v_cache
+        sks_n = sks_h = sks_d = svs_n = svs_h = svs_d = 0
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
         q,
         k_cache,
         v_cache,
+        k_s_arg,
+        v_s_arg,
         out,
         slots,
         cu_q,
@@ -856,6 +983,12 @@ def sparse_gqa_paged_prefill_triton(
         v_cache.stride(0),
         v_cache.stride(1),
         v_cache.stride(2),
+        sks_n,
+        sks_h,
+        sks_d,
+        svs_n,
+        svs_h,
+        svs_d,
         out.stride(0),
         out.stride(1),
         out.stride(2),
@@ -868,6 +1001,7 @@ def sparse_gqa_paged_prefill_triton(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SLOT_INDICES=True,
+        FP4=fp4,
         num_warps=warps,
         num_stages=stages,
     )

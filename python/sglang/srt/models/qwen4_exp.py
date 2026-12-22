@@ -3103,11 +3103,29 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         return loaded_params
 
     def precompile_kernels_after_loading(self) -> None:
+        import os as _os
+        if (
+            _os.environ.get("G40_VISION_INT4", "1") == "1"
+            and getattr(self, "visual", None) is not None
+        ):
+            try:
+                from sglang.srt.layers.quantization.g40_vision_int4 import (
+                    quantize_vision_module,
+                )
+
+                _n = quantize_vision_module(self.visual)
+                logger.info("[g40-vision-int4] quantized %d vision linears to int4", _n)
+            except Exception as _e:
+                logger.warning("[g40-vision-int4] skipped: %r", _e)
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
 
         if precompile_splitk_tactics():
             logger.info("Precompiled BF16 split-K GEMM tactics for Qwen4-Exp")
         self.model.prewarm_fused_hc()
+        try:
+            _g40_prewarm_triton_kernels()
+        except Exception as e:
+            logger.warning("[g40-prewarm] skipped: %r" % (e,))
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
@@ -3119,6 +3137,88 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             num_logical_experts=text_config.num_experts,
             num_groups=None,
         )
+
+
+
+
+def _g40_prewarm_triton_kernels():
+    """G40 local patch: device-load the GDN / short-conv Triton kernels while
+    VRAM headroom exists (weights loaded, pools not yet allocated)."""
+    import torch as _torch
+
+    def _log(msg):
+        logger.info("[g40-prewarm] " + msg)
+
+    dev = _torch.device("cuda")
+    T = 256
+
+    # 1) GDN chunked delta rule family (chunk h / kkt solve / chunk_fwd_o / l2norm / cumsum)
+    try:
+        from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
+
+        Hv, K, V = 16, 128, 128
+        q = _torch.randn(1, T, Hv, K, device=dev, dtype=_torch.bfloat16)
+        k = _torch.randn(1, T, Hv, K, device=dev, dtype=_torch.bfloat16)
+        v = _torch.randn(1, T, Hv, V, device=dev, dtype=_torch.bfloat16)
+        g = _torch.zeros(1, T, Hv, device=dev, dtype=_torch.bfloat16)
+        beta = _torch.ones(1, T, Hv, device=dev, dtype=_torch.bfloat16)
+        h0 = _torch.zeros(2, Hv, V, K, device=dev, dtype=_torch.bfloat16)
+        idx = _torch.tensor([1], device=dev, dtype=_torch.long)
+        cu = _torch.tensor([0, T], device=dev, dtype=_torch.long)
+        chunk_gated_delta_rule(
+            q, k, v, g, beta, initial_state=h0, initial_state_indices=idx,
+            cu_seqlens=cu, head_first=False, use_qk_l2norm_in_kernel=True,
+            inplace_update=True,
+        )
+        _torch.cuda.synchronize()
+        _log("gdn chunk ok")
+    except Exception as e:
+        _log("gdn chunk FAIL %r" % (e,))
+
+    # 2) GDN causal conv1d (prefill + decode variants)
+    try:
+        from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_fn
+
+        D, W = 4096, 4
+        x = _torch.randn(D, T, device=dev, dtype=_torch.bfloat16)
+        w = _torch.randn(D, W, device=dev, dtype=_torch.bfloat16)
+        cs = _torch.zeros(2, D, W - 1, device=dev, dtype=_torch.bfloat16)
+        qsl = _torch.tensor([0, T], device=dev, dtype=_torch.int32)
+        ci = _torch.tensor([1], device=dev, dtype=_torch.int32)
+        his = _torch.tensor([False], device=dev, dtype=_torch.bool)
+        causal_conv1d_fn(x, w, None, cs, qsl, [T], cache_indices=ci,
+                         has_initial_state=his, activation="silu")
+        _torch.cuda.synchronize()
+        _log("gdn conv ok")
+    except Exception as e:
+        _log("gdn conv FAIL %r" % (e,))
+
+    # 3) PLE short conv (qwen4 varlen conv, without and with track args)
+    try:
+        from sglang.kernels.ops.mamba.qwen4_short_conv import fused_qwen4_varlen_conv
+
+        C = 2048
+        x = _torch.randn(T, C, device=dev, dtype=_torch.bfloat16)
+        w = _torch.randn(C, 1, 4, device=dev, dtype=_torch.bfloat16)
+        st = _torch.zeros(2, C, 9, device=dev, dtype=_torch.bfloat16)
+        si = _torch.tensor([1], device=dev, dtype=_torch.long)
+        qsl = _torch.tensor([0, T], device=dev, dtype=_torch.long)
+        ri = _torch.zeros(T, device=dev, dtype=_torch.long)
+        to = _torch.arange(T, device=dev, dtype=_torch.long)
+        fused_qwen4_varlen_conv(x, w, st, si, qsl, ri, to, 3)
+        _torch.cuda.synchronize()
+        _log("ple varlen conv ok")
+        try:
+            fused_qwen4_varlen_conv(
+                x, w, st, si, qsl, ri, to, 3,
+                track_indices=si, track_offsets=_torch.zeros_like(si),
+            )
+            _torch.cuda.synchronize()
+            _log("ple varlen conv track ok")
+        except Exception as e:
+            _log("ple varlen conv track FAIL %r" % (e,))
+    except Exception as e:
+        _log("ple varlen conv FAIL %r" % (e,))
 
 
 EntryClass = [Qwen4ExpForConditionalGeneration]

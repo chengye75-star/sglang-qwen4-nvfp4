@@ -1915,10 +1915,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             sequence_lens, dtype=torch.int32, device=q.device
         )
         max_seqlen = max(sequence_lens, default=1)
-        if save_kv_cache and fp4_kv is None:
+        if save_kv_cache:
             # Every selected token, prefix or new, is in the pool now, so read
             # it in place instead of packing each request's whole context per
-            # layer.
+            # layer. FP4 pools are dequantized inside the attention kernel.
             batch_size = len(sequence_lens)
             kv_layer = pool.layer_router.read(layer.layer_id)
             if self._kv_shard_pool is not None:
@@ -1939,16 +1939,27 @@ class QwenSparseAttnBackend(AttentionBackend):
                 ]
             if slot_table.stride(-1) != 1:
                 slot_table = slot_table.contiguous()
+            if fp4_kv is None:
+                k_kv, v_kv, k_scales, v_scales = (
+                    kv_layer.key(),
+                    kv_layer.value(),
+                    None,
+                    None,
+                )
+            else:
+                k_kv, v_kv, (k_scales, v_scales) = fp4_kv
             output = sparse_gqa_paged_prefill_triton(
                 q.contiguous(),
-                kv_layer.key(),
-                kv_layer.value(),
+                k_kv,
+                v_kv,
                 slot_table,
                 topk_indices,
                 cu_seqlens_q,
                 sequence_lens_tensor,
                 layer.scaling,
                 max_q=max(extend_lens, default=1),
+                k_scales=k_scales,
+                v_scales=v_scales,
             )
             return self._pad_extend_output(output, num_output_rows)
 
